@@ -4,7 +4,7 @@ import scipy.sparse as sp
 import scipy.sparse.csgraph as csgraph
 import scipy.spatial
 
-from typing import Tuple
+from typing import Tuple, Literal
 
 # Import the compiled C++ module
 # Ensure the .so file is in the same directory or PYTHONPATH
@@ -13,6 +13,9 @@ try:
 except ImportError:
     print("Error: Could not import 'palms_cpp'. Ensure the compilation finished successfully and the .so file is accessible.")
     sys.exit(1)
+
+
+StripeMode = Literal['graph', 'direction_vector']
 
 
 def estimate_grid_orientation(points: np.ndarray, sample_size: int = 5000) -> float:
@@ -59,7 +62,93 @@ def estimate_grid_orientation(points: np.ndarray, sample_size: int = 5000) -> fl
     return peak_angle
 
 
-def create_stripes(points: np.ndarray, dir_vec: Tuple[float, float], resolution: float):
+def _create_stripes_graph(points: np.ndarray, dir_vec: Tuple[float, float], resolution: float) -> list[np.ndarray]:
+    """
+    Segments points into linear stripes using a graph-based nearest-neighbor search.
+    This links each point to its best 'downstream' neighbor, effectively bridging gaps
+    and ignoring grid aliasing artifacts.
+    
+    Args:
+        points: (N, 2) or (N, 3) array of points.
+        dir_vec: (u, v) normalized direction vector of the stripe orientation.
+        resolution: The grid resolution. Used to define search radius and lateral tolerance.
+    """
+    N = len(points)
+    if N == 0:
+        return []
+
+    search_radius = resolution * 3.0 # max distance to consider neighbors
+    lateral_tolerance = resolution * 0.6 # lateral deviation allowed
+
+    coords_2d = points[:, :2]
+    tree = scipy.spatial.KDTree(coords_2d)
+    
+    pairs = tree.query_pairs(r=search_radius, output_type='ndarray')
+    
+    if len(pairs) == 0:
+        return [np.array([i], dtype=int) for i in range(N)]
+
+    u_indices = pairs[:, 0]
+    v_indices = pairs[:, 1]
+    diff_vecs = coords_2d[v_indices] - coords_2d[u_indices]
+    
+    d_u, d_v = dir_vec
+    norm = np.sqrt(d_u**2 + d_v**2)
+    d_u, d_v = d_u / norm, d_v / norm
+    long_dist = diff_vecs[:, 0] * d_u + diff_vecs[:, 1] * d_v
+
+    lat_dist = np.abs(diff_vecs[:, 0] * d_v - diff_vecs[:, 1] * d_u)
+
+    # We want directed edges (source -> target). 
+    # KDTree returns undirected pairs (i < j).
+    # If long_dist > 0, i is upstream of j (i -> j).
+    # If long_dist < 0, j is upstream of i (j -> i).
+    
+    # Valid connections:
+    # 1. Must be roughly aligned (lateral deviation < tolerance)
+    # 2. Must not be the same point (abs(long_dist) > epsilon)
+    valid_mask = (lat_dist < lateral_tolerance) & (np.abs(long_dist) > 1e-4)
+    
+    valid_pairs = pairs[valid_mask]
+    valid_long = long_dist[valid_mask]
+    
+    swap_mask = valid_long < 0
+    
+    sources = np.where(swap_mask, valid_pairs[:, 1], valid_pairs[:, 0])
+    targets = np.where(swap_mask, valid_pairs[:, 0], valid_pairs[:, 1])
+    costs = np.abs(valid_long) # Cost is distance (prefer closest neighbor)
+
+    # We want linear stripes: 1 predecessor and 1 successor max per node.    
+    sort_idx = np.argsort(costs)
+    sorted_sources = sources[sort_idx]
+    sorted_targets = targets[sort_idx]
+    
+    next_node = np.full(N, -1, dtype=int)
+    has_incoming = np.zeros(N, dtype=bool)
+    
+    # Iterate through sorted edges (shortest/best first)
+    for s, t in zip(sorted_sources, sorted_targets):
+        if next_node[s] == -1 and not has_incoming[t]:
+            next_node[s] = t
+            has_incoming[t] = True
+
+    # Start nodes are those that have no incoming edges
+    start_nodes = np.where(~has_incoming)[0]
+    stripes = []
+    
+    for start in start_nodes:
+        chain = []
+        curr = start
+        while curr != -1:
+            chain.append(curr)
+            curr = next_node[curr]
+        
+        stripes.append(np.array(chain, dtype=int))
+        
+    return stripes
+
+
+def _create_stripes_direction_vector(points: np.ndarray, dir_vec: Tuple[float, float], resolution: float):
     """
     Segments points into linear stripes based on a direction vector.
     
@@ -91,6 +180,23 @@ def create_stripes(points: np.ndarray, dir_vec: Tuple[float, float], resolution:
     stripes = np.split(sorted_idx, breaks)
     
     return [s for s in stripes]
+
+
+def create_stripes(points: np.ndarray, dir_vec: Tuple[float, float], resolution: float, mode: StripeMode) -> list[np.ndarray]:
+    """
+    Creates stripes based on the specified mode.
+    
+    Args:
+        points: (N, 2) or (N, 3) array of points.
+        dir_vec: (u, v) normalized direction vector of the stripe orientation.
+        resolution: The grid resolution. Used to define search radius and lateral tolerance.
+    """
+    if mode == 'graph':
+        return _create_stripes_graph(points, dir_vec, resolution)
+    elif mode == 'direction_vector':
+        return _create_stripes_direction_vector(points, dir_vec, resolution)
+    else:
+        raise ValueError(f"Invalid mode '{mode}'. Supported modes: {StripeMode}.")
 
 
 def calc_givens_angles(n, eta):
@@ -178,10 +284,14 @@ def get_partitioning_sparse(points_xyz, a_global, b_global, c_global, tol=1e-2):
     return labels
 
 
-def palms_point_cloud(points, resolution, gamma=1.0, max_iter=100, nr_directions=8, verbose=True):
+def palms_point_cloud(points, resolution, gamma=1.0, max_iter=100, nr_directions=8, partitioning_tol=1e-2, mode: StripeMode = 'graph', verbose=True):
     """
     PALMS for Point Clouds with arbitrary number of directions.
     Increasing nr_directions improves robustness against grid artifacts.
+
+    Use partitioning_tol to control the final partitioning sensitivity. Higher partitioning_tol -> fewer partitions.
+    Use mode to switch between 'graph' and 'direction_vector' stripe generation methods. 
+    The 'graph' method is more robust to noise and gaps, while the 'direction_vector' method is faster but may produce shorter stripes in noisy data.
     """
     N = len(points)
     nr_channels = 1
@@ -197,7 +307,7 @@ def palms_point_cloud(points, resolution, gamma=1.0, max_iter=100, nr_directions
     if verbose: print(f"Generating stripes for {nr_directions} directions...")
     
     for d in dirs:
-        s = create_stripes(points, d, resolution=resolution)
+        s = create_stripes(points, d, resolution=resolution, mode=mode)
         all_stripes.append(s)
         
     nr_dirs = len(all_stripes)
@@ -284,6 +394,6 @@ def palms_point_cloud(points, resolution, gamma=1.0, max_iter=100, nr_directions
     c_mean = u_mean - a_mean * points[:, 0:1] - b_mean * points[:, 1:2]
     
     if verbose: print("\nGenerating Partition...")
-    partition = get_partitioning_sparse(points, a_mean, b_mean, c_mean)
+    partition = get_partitioning_sparse(points, a_mean, b_mean, c_mean, tol=partitioning_tol)
     
     return u_mean, partition, a_mean, b_mean, c_mean
