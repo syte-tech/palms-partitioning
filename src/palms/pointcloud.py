@@ -239,25 +239,23 @@ def compute_linewise_data_sparse(f, lambdas, taus, rhos, us, as_, bs, mu, nu, nr
     return (2 * f + mu * nr_dirs * w_s) / denom, y_s / (nr_dirs - 1), z_s / (nr_dirs - 1)
 
 
-def get_partitioning_sparse(points_xyz, a_global, b_global, c_global, tol=1e-2):
+def get_partitioning_sparse(points_xyz, a_global, b_global, c_global, radius, tol=1e-2):
     """
     Standard partitioning based on k-Nearest Neighbors.
     Edges are kept only if Jet values (a,b,c) are similar.
     """
     N = len(points_xyz)
-    # k=8 matches the 8-neighborhood of the image version
+    
+    # Query spatial pairs within the desired connection radius
     tree = scipy.spatial.KDTree(points_xyz[:, :2])
-    dists, indices = tree.query(points_xyz[:, :2], k=9) # k=9 because self is included
+    pairs = tree.query_pairs(r=radius, output_type='ndarray')
     
-    # Create edges (Source -> Target)
-    # We flatten the neighbor array
-    u_idx = np.repeat(np.arange(N), 8) # Source
-    v_idx = indices[:, 1:].flatten()   # Target (skip self at col 0)
-    
-    # Filter invalid (if k < 9 found)
-    mask = v_idx < N
-    u_idx = u_idx[mask]
-    v_idx = v_idx[mask]
+    if len(pairs) == 0:
+        return np.arange(N)  # Every point is its own cluster if no pairs are found
+
+    # Extract source and target indices for all edges
+    u_idx = pairs[:, 0]
+    v_idx = pairs[:, 1]
 
     def check_diff(arr):
         val_u = arr[u_idx, 0]
@@ -284,7 +282,7 @@ def get_partitioning_sparse(points_xyz, a_global, b_global, c_global, tol=1e-2):
     return labels
 
 
-def palms_point_cloud(points, resolution, gamma=1.0, max_iter=100, nr_directions=8, partitioning_tol=1e-2, mode: StripeMode = 'graph', verbose=True):
+def palms_point_cloud(points, resolution, gamma=1.0, max_iter=100, nr_directions=8, partitioning_tol=1e-2, partitioning_radius=None, mode: StripeMode = 'graph', verbose=True, angles=None):
     """
     PALMS for Point Clouds with arbitrary number of directions.
     Increasing nr_directions improves robustness against grid artifacts.
@@ -293,13 +291,19 @@ def palms_point_cloud(points, resolution, gamma=1.0, max_iter=100, nr_directions
     Use mode to switch between 'graph' and 'direction_vector' stripe generation methods. 
     The 'graph' method is more robust to noise and gaps, while the 'direction_vector' method is faster but may produce shorter stripes in noisy data.
     """
+
+    if partitioning_radius is None:
+        # default to 1.5x resolution to allow bridging slight diagonal gaps in the grid
+        partitioning_radius = resolution * 5.0
+
     N = len(points)
     nr_channels = 1
     f = points[:, 2:3].astype(np.float64)
     
     # 1. Generate Directions & Stripes
     # Angles from 0 to 180 degrees (0 to pi)
-    angles = np.linspace(0, np.pi, nr_directions, endpoint=False)
+    if angles is None:
+        angles = np.linspace(0, np.pi, nr_directions, endpoint=False)
     # Direction vectors: [cos(theta), sin(theta)]
     dirs = [np.array([np.cos(theta), np.sin(theta)]) for theta in angles]
     
@@ -394,6 +398,6 @@ def palms_point_cloud(points, resolution, gamma=1.0, max_iter=100, nr_directions
     c_mean = u_mean - a_mean * points[:, 0:1] - b_mean * points[:, 1:2]
     
     if verbose: print("\nGenerating Partition...")
-    partition = get_partitioning_sparse(points, a_mean, b_mean, c_mean, tol=partitioning_tol)
+    partition = get_partitioning_sparse(points, a_mean, b_mean, c_mean, radius=partitioning_radius, tol=partitioning_tol)
     
     return u_mean, partition, a_mean, b_mean, c_mean
