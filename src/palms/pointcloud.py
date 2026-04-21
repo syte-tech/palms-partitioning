@@ -77,7 +77,7 @@ def _create_stripes_graph(points: np.ndarray, dir_vec: Tuple[float, float], reso
     if N == 0:
         return []
 
-    search_radius = resolution * 3.0 # max distance to consider neighbors
+    search_radius = resolution * 5.0 # max distance to consider neighbors
     lateral_tolerance = resolution * 0.6 # lateral deviation allowed
 
     coords_2d = points[:, :2]
@@ -239,38 +239,68 @@ def compute_linewise_data_sparse(f, lambdas, taus, rhos, us, as_, bs, mu, nu, nr
     return (2 * f + mu * nr_dirs * w_s) / denom, y_s / (nr_dirs - 1), z_s / (nr_dirs - 1)
 
 
-def get_partitioning_sparse(points_xyz, a_global, b_global, c_global, radius, tol=1e-2):
+def get_partitioning_sparse(points_xyz, a_global, b_global, c_global, radius, tol=1e-2, atol_a=0.01, atol_b=0.01, atol_c=0.05):
     """
-    Standard partitioning based on k-Nearest Neighbors.
-    Edges are kept only if Jet values (a,b,c) are similar.
+    Partitioning based on a spatial graph. 
+    Uses Delaunay triangulation to robustly connect adjacent scanlines, 
+    filtered by 3D radius and vertical jumps to sever cliffs.
     """
     N = len(points_xyz)
     
-    # Query spatial pairs within the desired connection radius
-    tree = scipy.spatial.KDTree(points_xyz[:, :2])
-    pairs = tree.query_pairs(r=radius, output_type='ndarray')
-    
-    if len(pairs) == 0:
-        return np.arange(N)  # Every point is its own cluster if no pairs are found
+    # delaunay triangulation to bridge anisotropic gaps (like scanlines)
+    try:
+        tri = scipy.spatial.Delaunay(points_xyz[:, :2])
+        
+        edges = set()
+        for simplex in tri.simplices:
+            edges.add(tuple(sorted((simplex[0], simplex[1]))))
+            edges.add(tuple(sorted((simplex[1], simplex[2]))))
+            edges.add(tuple(sorted((simplex[2], simplex[0]))))
+        
+        edges_arr = np.array(list(edges))
+        u_idx = edges_arr[:, 0]
+        v_idx = edges_arr[:, 1]
+        
+        # prevents leaping across huge empty 3D voids
+        dists_3d = np.linalg.norm(points_xyz[u_idx] - points_xyz[v_idx], axis=1)
+        valid_dist_mask = dists_3d <= radius
+        u_idx = u_idx[valid_dist_mask]
+        v_idx = v_idx[valid_dist_mask]
+        
+    except Exception as e:
+        # fallback to 3D KDTree if Delaunay fails
+        tree = scipy.spatial.KDTree(points_xyz) # Now uses full 3D points
+        pairs = tree.query_pairs(r=radius, output_type='ndarray')
+        if len(pairs) == 0:
+            return np.arange(N)
+        u_idx = pairs[:, 0]
+        v_idx = pairs[:, 1]
 
-    # Extract source and target indices for all edges
-    u_idx = pairs[:, 0]
-    v_idx = pairs[:, 1]
+    if len(u_idx) == 0:
+        return np.arange(N)
 
-    def check_diff(arr):
+    def is_similar(arr, atol):
         val_u = arr[u_idx, 0]
         val_v = arr[v_idx, 0]
-        denom = np.abs(val_u) + np.abs(val_v)
-        mask_denom = denom > 1e-9
-        diff = np.zeros_like(val_u)
-        diff[mask_denom] = np.abs(val_u[mask_denom] - val_v[mask_denom]) / denom[mask_denom]
-        return diff
+        return np.abs(val_u - val_v) <= (atol + tol * (np.abs(val_u) + np.abs(val_v)))
 
-    diff_a = check_diff(a_global)
-    diff_b = check_diff(b_global)
-    diff_c = check_diff(c_global)
+    # use absolute tolerances to allow near-flat/similar scanlines to merge safely
+    valid_a = is_similar(a_global, atol=atol_a)
+    valid_b = is_similar(b_global, atol=atol_b)
     
-    is_connected = (diff_a <= tol) & (diff_b <= tol) & (diff_c <= tol)
+    # fix the "lever arm" effect for intercepts (c):
+    # Evaluate the plane discontinuity at the local boundary midpoint between the two points 
+    # instead of comparing the extrapolated 'c' at the distant global origin.
+    mid_x = (points_xyz[u_idx, 0] + points_xyz[v_idx, 0]) / 2.0
+    mid_y = (points_xyz[u_idx, 1] + points_xyz[v_idx, 1]) / 2.0
+    
+    poly_u = a_global[u_idx, 0] * mid_x + b_global[u_idx, 0] * mid_y + c_global[u_idx, 0]
+    poly_v = a_global[v_idx, 0] * mid_x + b_global[v_idx, 0] * mid_y + c_global[v_idx, 0]
+    
+    local_c_diff = np.abs(poly_u - poly_v)
+    valid_c = local_c_diff <= (atol_c + tol * (np.abs(poly_u) + np.abs(poly_v)))
+    
+    is_connected = valid_a & valid_b & valid_c
     
     valid_u = u_idx[is_connected]
     valid_v = v_idx[is_connected]
@@ -282,7 +312,7 @@ def get_partitioning_sparse(points_xyz, a_global, b_global, c_global, radius, to
     return labels
 
 
-def palms_point_cloud(points, resolution, gamma=1.0, max_iter=100, nr_directions=8, partitioning_tol=1e-2, partitioning_radius=None, mode: StripeMode = 'graph', verbose=True, angles=None):
+def palms_point_cloud(points, resolution, gamma=1.0, max_iter=100, nr_directions=8, partitioning_tol=1e-2, partitioning_radius=None, atol_c=None, mode: StripeMode = 'graph', verbose=True, angles=None):
     """
     PALMS for Point Clouds with arbitrary number of directions.
     Increasing nr_directions improves robustness against grid artifacts.
@@ -295,6 +325,10 @@ def palms_point_cloud(points, resolution, gamma=1.0, max_iter=100, nr_directions
     if partitioning_radius is None:
         # default to 1.5x resolution to allow bridging slight diagonal gaps in the grid
         partitioning_radius = resolution * 5.0
+
+    if atol_c is None:
+        # tolerance for the intercept to allow merging of near-flat scanlines
+        atol_c = resolution * 0.5
 
     N = len(points)
     nr_channels = 1
@@ -398,6 +432,6 @@ def palms_point_cloud(points, resolution, gamma=1.0, max_iter=100, nr_directions
     c_mean = u_mean - a_mean * points[:, 0:1] - b_mean * points[:, 1:2]
     
     if verbose: print("\nGenerating Partition...")
-    partition = get_partitioning_sparse(points, a_mean, b_mean, c_mean, radius=partitioning_radius, tol=partitioning_tol)
+    partition = get_partitioning_sparse(points, a_mean, b_mean, c_mean, radius=partitioning_radius, tol=partitioning_tol, atol_c=atol_c)
     
     return u_mean, partition, a_mean, b_mean, c_mean
