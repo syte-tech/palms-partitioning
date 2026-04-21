@@ -312,7 +312,7 @@ def get_partitioning_sparse(points_xyz, a_global, b_global, c_global, radius, to
     return labels
 
 
-def palms_point_cloud(points, resolution, gamma=1.0, max_iter=100, nr_directions=8, partitioning_tol=1e-2, partitioning_radius=None, atol_c=None, mode: StripeMode = 'graph', verbose=True, angles=None):
+def palms_point_cloud(points, resolution, gamma=1.0, max_iter=100, nr_directions=8, partitioning_tol=1e-2, partitioning_radius=None, atol_a=0.01, atol_b=0.01, atol_c=None, mode: StripeMode = 'graph', verbose=True, angles=None):
     """
     PALMS for Point Clouds with arbitrary number of directions.
     Increasing nr_directions improves robustness against grid artifacts.
@@ -432,6 +432,6 @@ def palms_point_cloud(points, resolution, gamma=1.0, max_iter=100, nr_directions
     c_mean = u_mean - a_mean * points[:, 0:1] - b_mean * points[:, 1:2]
     
     if verbose: print("\nGenerating Partition...")
-    partition = get_partitioning_sparse(points, a_mean, b_mean, c_mean, radius=partitioning_radius, tol=partitioning_tol, atol_c=atol_c)
+    partition = get_partitioning_sparse(points, a_mean, b_mean, c_mean, radius=partitioning_radius, tol=partitioning_tol, atol_a=atol_a, atol_b=atol_b, atol_c=atol_c)
     
     return u_mean, partition, a_mean, b_mean, c_mean
