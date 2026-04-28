@@ -239,7 +239,7 @@ def compute_linewise_data_sparse(f, lambdas, taus, rhos, us, as_, bs, mu, nu, nr
     return (2 * f + mu * nr_dirs * w_s) / denom, y_s / (nr_dirs - 1), z_s / (nr_dirs - 1)
 
 
-def get_partitioning_sparse(points_xyz, a_global, b_global, c_global, radius, tol=1e-2, atol_a=0.01, atol_b=0.01, atol_c=0.05):
+def get_partitioning_sparse(points_xyz, a_global, b_global, c_global, radius, slope_tol=0.05, z_step_tol=0.25):
     """
     Partitioning based on a spatial graph. 
     Uses Delaunay triangulation to robustly connect adjacent scanlines, 
@@ -278,29 +278,27 @@ def get_partitioning_sparse(points_xyz, a_global, b_global, c_global, radius, to
 
     if len(u_idx) == 0:
         return np.arange(N)
-
-    def is_similar(arr, atol):
-        val_u = arr[u_idx, 0]
-        val_v = arr[v_idx, 0]
-        return np.abs(val_u - val_v) <= (atol + tol * (np.abs(val_u) + np.abs(val_v)))
-
-    # use absolute tolerances to allow near-flat/similar scanlines to merge safely
-    valid_a = is_similar(a_global, atol=atol_a)
-    valid_b = is_similar(b_global, atol=atol_b)
     
-    # fix the "lever arm" effect for intercepts (c):
-    # Evaluate the plane discontinuity at the local boundary midpoint between the two points 
-    # instead of comparing the extrapolated 'c' at the distant global origin.
+    # combine slopes 'a' and 'b' into a single Euclidean magnitude,
+    # this checks the total angular tilt difference between the two planes
+    da = a_global[u_idx, 0] - a_global[v_idx, 0]
+    db = b_global[u_idx, 0] - b_global[v_idx, 0]
+    slope_diff = np.sqrt(da**2 + db**2)
+    
+    valid_slopes = slope_diff <= slope_tol
+    
+    # check the physical discontinuity at the local boundary to avoid the lever arm effect
+    # (we calculate the plane height at the midpoint between the two points)
     mid_x = (points_xyz[u_idx, 0] + points_xyz[v_idx, 0]) / 2.0
     mid_y = (points_xyz[u_idx, 1] + points_xyz[v_idx, 1]) / 2.0
     
     poly_u = a_global[u_idx, 0] * mid_x + b_global[u_idx, 0] * mid_y + c_global[u_idx, 0]
     poly_v = a_global[v_idx, 0] * mid_x + b_global[v_idx, 0] * mid_y + c_global[v_idx, 0]
+
+    step_diff = np.abs(poly_u - poly_v)
+    valid_heights = step_diff <= z_step_tol
     
-    local_c_diff = np.abs(poly_u - poly_v)
-    valid_c = local_c_diff <= (atol_c + tol * (np.abs(poly_u) + np.abs(poly_v)))
-    
-    is_connected = valid_a & valid_b & valid_c
+    is_connected = valid_slopes & valid_heights
     
     valid_u = u_idx[is_connected]
     valid_v = v_idx[is_connected]
@@ -312,7 +310,19 @@ def get_partitioning_sparse(points_xyz, a_global, b_global, c_global, radius, to
     return labels
 
 
-def palms_point_cloud(points, resolution, gamma=1.0, max_iter=100, nr_directions=8, partitioning_tol=1e-2, partitioning_radius=None, atol_a=0.01, atol_b=0.01, atol_c=None, mode: StripeMode = 'graph', verbose=True, angles=None):
+def palms_point_cloud(
+        points, 
+        resolution, 
+        gamma=1.0, 
+        max_iter=100, 
+        nr_directions=8, 
+        partitioning_slope_tol=0.05, # corresponds to ~3 degrees of slope difference tolerance
+        partitioning_z_step_tol=None, 
+        partitioning_radius=None, 
+        mode: StripeMode = 'graph', 
+        verbose=True, 
+        angles=None
+    ):
     """
     PALMS for Point Clouds with arbitrary number of directions.
     Increasing nr_directions improves robustness against grid artifacts.
@@ -326,9 +336,8 @@ def palms_point_cloud(points, resolution, gamma=1.0, max_iter=100, nr_directions
         # default to 1.5x resolution to allow bridging slight diagonal gaps in the grid
         partitioning_radius = resolution * 5.0
 
-    if atol_c is None:
-        # tolerance for the intercept to allow merging of near-flat scanlines
-        atol_c = resolution * 0.5
+    if partitioning_z_step_tol is None:
+        partitioning_z_step_tol = resolution * 2.0
 
     N = len(points)
     nr_channels = 1
@@ -432,6 +441,6 @@ def palms_point_cloud(points, resolution, gamma=1.0, max_iter=100, nr_directions
     c_mean = u_mean - a_mean * points[:, 0:1] - b_mean * points[:, 1:2]
     
     if verbose: print("\nGenerating Partition...")
-    partition = get_partitioning_sparse(points, a_mean, b_mean, c_mean, radius=partitioning_radius, tol=partitioning_tol, atol_a=atol_a, atol_b=atol_b, atol_c=atol_c)
+    partition = get_partitioning_sparse(points, a_mean, b_mean, c_mean, radius=partitioning_radius, slope_tol=partitioning_slope_tol, z_step_tol=partitioning_z_step_tol)
     
     return u_mean, partition, a_mean, b_mean, c_mean
