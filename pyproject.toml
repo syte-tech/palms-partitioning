@@ -1,14 +1,20 @@
+[build-system]
+requires = ["setuptools>=61", "pybind11>=2.10", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "palms"
 version = "0.1.0"
-description = "Add your description here"
+description = "PALMS Image and Point Cloud Partitioning"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "matplotlib",
     "numpy",
     "plotly",
-    "pybind11",
     "scipy",
-    "setuptools",
 ]
+
+[tool.setuptools]
+# Sources, package layout, and the C++ extension are configured in setup.py.
+# The extension links against system armadillo + libomp (install via Homebrew on macOS).

@@ -18,8 +18,10 @@ sources = [
     "src/cpp/GenerateSystemMatrices.cpp",
     "src/cpp/GetIndexes.cpp",
     "src/cpp/Interval.cpp",
+    "src/cpp/IntervalPos.cpp",
     "src/cpp/LinewisePartitioning.cpp",
     "src/cpp/ReconstructionFromPartition.cpp",
+    "src/cpp/SparseSolverPositioned.cpp",
     "src/cpp/Stripe.cpp"
 ]
 

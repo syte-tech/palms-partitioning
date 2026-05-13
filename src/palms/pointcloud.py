@@ -1,3 +1,4 @@
+import time
 import sys
 import numpy as np
 import scipy.sparse as sp
@@ -199,6 +200,28 @@ def create_stripes(points: np.ndarray, dir_vec: Tuple[float, float], resolution:
         raise ValueError(f"Invalid mode '{mode}'. Supported modes: {StripeMode}.")
 
 
+def _local_plane_fits(points: np.ndarray, k: int = 12) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Per-point least-squares plane fit z ≈ a*x + b*y + c using k nearest neighbors in XY.
+    Returns (a, b), each shape (N,). Vectorized via batched normal equations.
+    """
+    N = len(points)
+    k = min(k, N)
+    tree = scipy.spatial.KDTree(points[:, :2])
+    _, nn_idx = tree.query(points[:, :2], k=k)
+    P = points[nn_idx]  # (N, k, 3)
+    X = np.empty((N, k, 3))
+    X[:, :, 0] = P[:, :, 0]
+    X[:, :, 1] = P[:, :, 1]
+    X[:, :, 2] = 1.0
+    y = P[:, :, 2]
+    XTX = np.einsum('nki,nkj->nij', X, X)
+    XTy = np.einsum('nki,nk->ni', X, y)
+    XTX += np.eye(3)[None, :, :] * 1e-9  # guard against singular neighborhoods
+    coef = np.linalg.solve(XTX, XTy[..., None])[..., 0]  # (N, 3)
+    return coef[:, 0], coef[:, 1]
+
+
 def calc_givens_angles(n, eta):
     A = np.zeros((2 * n, 2))
     indices = np.arange(1, n + 1)
@@ -245,6 +268,7 @@ def get_partitioning_sparse(points_xyz, a_global, b_global, c_global, radius, sl
     Uses Delaunay triangulation to robustly connect adjacent scanlines, 
     filtered by 3D radius and vertical jumps to sever cliffs.
     """
+    print(f"radius: {radius:.2f}, slope_tol: {slope_tol:.4f}, z_step_tol: {z_step_tol:.2f}")
     N = len(points_xyz)
     
     # delaunay triangulation to bridge anisotropic gaps (like scanlines)
@@ -268,6 +292,8 @@ def get_partitioning_sparse(points_xyz, a_global, b_global, c_global, radius, sl
         v_idx = v_idx[valid_dist_mask]
         
     except Exception as e:
+        print("Delaunay triangulation failed, falling back to KDTree for neighbor search. Error:", e)
+        raise e
         # fallback to 3D KDTree if Delaunay fails
         tree = scipy.spatial.KDTree(points_xyz) # Now uses full 3D points
         pairs = tree.query_pairs(r=radius, output_type='ndarray')
@@ -284,6 +310,7 @@ def get_partitioning_sparse(points_xyz, a_global, b_global, c_global, radius, sl
     da = a_global[u_idx, 0] - a_global[v_idx, 0]
     db = b_global[u_idx, 0] - b_global[v_idx, 0]
     slope_diff = np.sqrt(da**2 + db**2)
+    # print(f"histogram of slope differences: {np.histogram(slope_diff, bins=20)}")
     
     valid_slopes = slope_diff <= slope_tol
     
@@ -311,25 +338,37 @@ def get_partitioning_sparse(points_xyz, a_global, b_global, c_global, radius, sl
 
 
 def palms_point_cloud(
-        points, 
-        resolution, 
-        gamma=1.0, 
+        points,
+        resolution,
+        gamma=1.0,
         max_iter=100, 
         nr_directions=8, 
         partitioning_slope_tol=0.05, # corresponds to ~3 degrees of slope difference tolerance
         partitioning_z_step_tol=None, 
         partitioning_radius=None, 
-        mode: StripeMode = 'graph', 
-        verbose=True, 
-        angles=None
+        mode: StripeMode = 'graph',
+        verbose=True,
+        angles=None,
+        seed_slopes_from_local_fit: bool = True,
+        seed_local_fit_k: int = 12,
     ):
     """
     PALMS for Point Clouds with arbitrary number of directions.
     Increasing nr_directions improves robustness against grid artifacts.
 
-    Use partitioning_tol to control the final partitioning sensitivity. Higher partitioning_tol -> fewer partitions.
-    Use mode to switch between 'graph' and 'direction_vector' stripe generation methods. 
-    The 'graph' method is more robust to noise and gaps, while the 'direction_vector' method is faster but may produce shorter stripes in noisy data.
+    Parameters:
+    - points: (N, 3) array of XYZ coordinates.
+    - resolution: The expected grid resolution (e.g. Lidar point spacing).
+    - gamma: Regularization strength (higher = smoother).
+    - max_iter: Maximum number of ADMM iterations.
+    - nr_directions: Number of stripe directions to use (e.g. 2 for x-y-only or 4 to include diagonals).
+    - partitioning_slope_tol: Slope difference tolerance for partitioning (in slope units, not degrees). Higher partitioning_tol -> fewer partitions.
+    - partitioning_z_step_tol: Vertical step tolerance for partitioning (in same units as Z, e.g. meters). If None, defaults to 2x resolution.
+    - partitioning_radius: Spatial radius for connecting points in partitioning. If None, defaults to 5x resolution.
+    - mode: Method for creating stripes. 'graph' uses a graph-based approach to connect neighbors, while 'direction_vector' uses a simpler method based on sorting points along the direction vector. 'graph' is more robust to noise and gaps, while 'direction_vector' is faster but may produce shorter stripes in noisy data.
+    - angles: Optional array of angles (in radians) for the stripe directions. If None, they will be evenly spaced from 0 to 180 degrees.
+    - seed_slopes_from_local_fit: Whether to initialize the slope variables (a, b) from local plane fits. This can help convergence and produce sharper ridges, but adds computational cost.
+    - seed_local_fit_k: Number of neighbors to use for local plane fits when seeding slopes.
     """
 
     if partitioning_radius is None:
@@ -361,7 +400,19 @@ def palms_point_cloud(
     max_len = max([len(s) for dirs in all_stripes for s in dirs] + [100])
 
     # 2. ADMM Init
-    u0 = f.copy(); a0 = np.zeros_like(f); b0 = np.zeros_like(f)
+    u0 = f.copy()
+    if seed_slopes_from_local_fit:
+        t0 = time.time()
+        a_loc, b_loc = _local_plane_fits(points, k=seed_local_fit_k)
+        a0 = a_loc.reshape(N, 1).astype(np.float64)
+        b0 = b_loc.reshape(N, 1).astype(np.float64)
+        t1 = time.time()
+        if verbose:
+            print(f"Seeded slopes from local plane fit (k={seed_local_fit_k}): "
+                  f"|a|_mean={np.abs(a0).mean():.4f}, |b|_mean={np.abs(b0).mean():.4f}"
+                  f" in {t1 - t0:.2f} seconds.")
+    else:
+        a0 = np.zeros_like(f); b0 = np.zeros_like(f)
     us = [u0.copy() for _ in range(nr_dirs)]
     as_ = [a0.copy() for _ in range(nr_dirs)]
     bs = [b0.copy() for _ in range(nr_dirs)]
@@ -375,49 +426,51 @@ def palms_point_cloud(
     # 3. Optimization Loop
     for it in range(1, max_iter + 1):
         eta = np.sqrt((2 + mu * nr_dirs * (nr_dirs - 1)) / (nu * nr_dirs * (nr_dirs - 1)))
-        
-        C_lin, S_lin, C_const, S_const = calc_givens_angles(max_len + 10, eta)
-        C_lin = np.asfortranarray(C_lin); S_lin = np.asfortranarray(S_lin)
-        C_const = np.asfortranarray(C_const); S_const = np.asfortranarray(S_const)
-        
+
         for s in range(nr_dirs):
             gamma_s = (2 * 1.0 * gamma) / ((nr_dirs - 1) * nu)
-            
+
             us_data, as_data, bs_data = compute_linewise_data_sparse(f, lambdas, taus, rhos, us, as_, bs, mu, nu, nr_dirs, s)
-            
+
             # Map Slopes: Global (a,b) -> Local (Parallel, Perp)
             # Parallel (p) = a*cos + b*sin
             # Perp (q)     = -a*sin + b*cos
             cos_t = dirs[s][0]
             sin_t = dirs[s][1]
-            
+
             in_par  =  as_data * cos_t + bs_data * sin_t
             in_perp = -as_data * sin_t + bs_data * cos_t
-            
-            list_u, list_a, list_b = [], [], []
+
+            list_u, list_a, list_b, list_pos = [], [], [], []
             current_stripes = all_stripes[s]
-            
+
             for idx in current_stripes:
-                d_u = us_data[idx].T.copy(order='F')
-                d_par = in_par[idx].T.copy(order='F')
+                # Physical positions along the stripe direction. Zero-offset per
+                # stripe for numerical conditioning of the OLS normal equations.
+                pos_along = points[idx, 0] * cos_t + points[idx, 1] * sin_t
+                pos_along = pos_along - pos_along[0]
+
+                d_u    = us_data[idx].T.copy(order='F')
+                d_par  = in_par[idx].T.copy(order='F')
                 d_perp = in_perp[idx].T.copy(order='F')
-                
+
                 list_u.append((idx.astype(np.uint64), d_u))
                 list_a.append((idx.astype(np.uint64), d_par))
                 list_b.append((idx.astype(np.uint64), d_perp))
-            
-            dummy = np.zeros((N,1,1), order='F')
+                list_pos.append(np.ascontiguousarray(pos_along, dtype=np.float64))
+
             u_res, p_res, q_res = palms_cpp.sparse_solver(
-                N, nr_channels, dummy, dummy, dummy, 
-                list_u, list_a, list_b, gamma_s, eta, C_lin, S_lin, C_const, S_const
+                N, nr_channels,
+                list_u, list_a, list_b, list_pos,
+                gamma_s, eta
             )
-            
+
             u_out = np.array(u_res).reshape(N,1)
             p_out = np.array(p_res).reshape(N,1)
             q_out = np.array(q_res).reshape(N,1)
-            
+
             us[s] = u_out
-            
+
             # Rotate Back: Local -> Global
             # a = p*cos - q*sin
             # b = p*sin + q*cos
