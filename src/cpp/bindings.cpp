@@ -8,6 +8,8 @@
 #include <pybind11/stl.h>
 #include <utility>
 #include "linewiseAffineMS.h"
+#include <chrono>
+#include <cstdio>
 
 namespace py = pybind11;
 
@@ -68,6 +70,9 @@ linewise_solver_py(
 // --- 2. Point Cloud Solver (Sparse/Stripes) ---
 std::tuple<py::array_t<double>, py::array_t<double>, py::array_t<double>> 
 sparse_solver_py(
+    using Clock = std::chrono::steady_clock;
+    const auto t_total_start = Clock::now();
+
     int num_points, 
     int nr_channels,
     // Dummy inputs for shape/compatibility (content ignored if stripes provided)
@@ -85,6 +90,7 @@ sparse_solver_py(
     py::array_t<double> c_const,
     py::array_t<double> s_const
 ) {
+
     // Outputs (N x 1 x C)
     auto u_out = py::array_t<double, py::array::f_style>({num_points, 1, nr_channels});
     auto a_out = py::array_t<double, py::array::f_style>({num_points, 1, nr_channels});
@@ -116,9 +122,14 @@ sparse_solver_py(
         return cpp_stripes;
     };
 
+    const auto t_conversion_start = Clock::now();
+
     std::vector<Stripe> L_udata = convert_stripes(stripes_u);
     std::vector<Stripe> L_adata = convert_stripes(stripes_a);
     std::vector<Stripe> L_bdata = convert_stripes(stripes_b);
+
+    const auto t_conversion_end = Clock::now();
+    const auto t_solver_start = Clock::now();
 
     // Rotation Matrices
     mat C_linear(static_cast<double*>(c_lin.request().ptr), c_lin.shape(0), c_lin.shape(1), false, true);
@@ -133,6 +144,32 @@ sparse_solver_py(
                            L_udata, L_adata, L_bdata, gamma_s, eta_s, 
                            C_linear, S_linear, C_const, S_const);
     }
+
+    const auto t_solver_end = Clock::now();
+    const auto t_total_end = Clock::now();
+
+    const double conversion_ms =
+        std::chrono::duration<double, std::milli>(
+            t_conversion_end - t_conversion_start
+        ).count();
+
+    const double solver_ms =
+        std::chrono::duration<double, std::milli>(
+            t_solver_end - t_solver_start
+        ).count();
+
+    const double total_ms =
+        std::chrono::duration<double, std::milli>(
+            t_total_end - t_total_start
+        ).count();
+
+    std::fprintf(
+        stderr,
+        "PALMS total %.3f ms | conversion %.3f ms | solver %.3f ms\n",
+        total_ms,
+        conversion_ms,
+        solver_ms
+    );
 
     // FIX: Use std::make_tuple
     return std::make_tuple(u_out, a_out, b_out);
