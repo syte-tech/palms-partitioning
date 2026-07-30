@@ -1,30 +1,13 @@
 #ifndef STRIPE_H
 #define STRIPE_H
-
 #define ARMA_NO_DEBUG
 #include <armadillo>
-
+#include <utility>
 using namespace arma;
-
-class Stripe
-{
-private:
-    mat data;
-    uvec indices; //for using .elem, i.e. linear ("idx" in matlab) indices
-public:
-    //Getter
-    mat getData();
-    uvec getIndices();
-    //Setter
-    void setData(mat data_new);
-    void setIndices(uvec indices_new);
-    //Destructor
-    ~Stripe();
-    //Constructor
-    Stripe(mat data_new,uvec indices_new);
-    Stripe();
-    //Give length
-    int giveLength();
+class Stripe { mat data; uvec indices; public:
+    const mat& getData() const noexcept { return data; } const uvec& getIndices() const noexcept { return indices; }
+    void setData(mat x) { data=std::move(x); } void setIndices(uvec x) { indices=std::move(x); }
+    ~Stripe() = default; Stripe(mat d,uvec i) : data(std::move(d)),indices(std::move(i)) {} Stripe() = default;
+    int giveLength() const noexcept { return static_cast<int>(data.n_cols); }
 };
-
 #endif

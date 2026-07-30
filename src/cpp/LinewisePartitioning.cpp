@@ -28,34 +28,35 @@ void LinewisePartitioning(cube &u_out,cube &a_out,cube &b_out,
         Stripe &stripe_udata     = L_udata[iter];
         Stripe &stripe_adata     = L_adata[iter];
         Stripe &stripe_bdata     = L_bdata[iter];
+        const mat &udata = stripe_udata.getData();
+        const mat &adata = stripe_adata.getData();
+        const mat &bdata = stripe_bdata.getData();
         // Length of current 1D-problem
         int stripe_length = stripe_udata.giveLength();
         // Linear indices of current stripe within 2D domain
-        uvec linear_indices = stripe_udata.getIndices();
+        const uvec &linear_indices = stripe_udata.getIndices();
         // Catch stripes of length 1
         if(stripe_length < 2) {
-            u_out.elem(linear_indices) = stripe_udata.getData().t();
-            a_out.elem(linear_indices) = stripe_adata.getData().t();
-            b_out.elem(linear_indices) = stripe_bdata.getData().t();
+            u_out.elem(linear_indices) = udata.t();
+            a_out.elem(linear_indices) = adata.t();
+            b_out.elem(linear_indices) = bdata.t();
             continue;
         }
 
         // The 1D partition is encoded by the vector L
         ivec L(stripe_length);
+        mat udata_scaled = eta_s*udata;
 
-        // [1,r]-errors
-        vec Eps1R = Compute1rErrors(eta_s*stripe_udata.getData(),stripe_adata.getData(),stripe_bdata.getData(),
-                                           nr_channels,C_linear,S_linear,C_const,S_const);
         // Find optimal 1D partition
-        FindBest1DPartition(stripe_udata.getData(),stripe_adata.getData(),stripe_bdata.getData(),stripe_length,
-                                     nr_channels,gamma_s,eta_s,Eps1R,C_linear,S_linear,C_const,S_const,L);
+        FindBest1DPartition(udata_scaled,adata,bdata,stripe_length,
+                                     nr_channels,gamma_s,C_linear,S_linear,C_const,S_const,L);
 
 
         // Get solution from partition and assign to stripe
-        mat a_curr = zeros(nr_channels, stripe_length);
-        mat b_curr = zeros(nr_channels, stripe_length);
-        mat u_curr = zeros(nr_channels, stripe_length);
-        ReconstructionFromPartition(L,stripe_udata.getData(),stripe_adata.getData(),stripe_bdata.getData(),
+        mat a_curr(nr_channels, stripe_length, fill::none);
+        mat b_curr(nr_channels, stripe_length, fill::none);
+        mat u_curr(nr_channels, stripe_length, fill::none);
+        ReconstructionFromPartition(L,udata,udata_scaled,adata,bdata,
                          stripe_length,nr_channels,eta_s,C_linear,S_linear,u_curr,a_curr,b_curr);
 
 
@@ -68,42 +69,43 @@ void LinewisePartitioning(cube &u_out,cube &a_out,cube &b_out,
 
 void RunSolverOnStripes(cube &u_out, cube &a_out, cube &b_out,
                         const int nr_channels,
-                        std::vector<Stripe> &L_udata, 
-                        std::vector<Stripe> &L_adata,
-                        std::vector<Stripe> &L_bdata,
+                        const std::vector<Stripe> &L_udata, 
+                        const std::vector<Stripe> &L_adata,
+                        const std::vector<Stripe> &L_bdata,
                         double gamma_s, double eta_s,
-                        mat &C_linear, mat &S_linear, mat &C_const, mat &S_const) 
+                        const mat &C_linear, const mat &S_linear, const mat &C_const, const mat &S_const) 
 {
     #pragma omp parallel for schedule(dynamic)
     for(unsigned int iter = 0; iter < L_udata.size(); ++iter) {
-        Stripe &stripe_udata = L_udata[iter];
-        Stripe &stripe_adata = L_adata[iter];
-        Stripe &stripe_bdata = L_bdata[iter];
+        const Stripe &stripe_udata = L_udata[iter];
+        const Stripe &stripe_adata = L_adata[iter];
+        const Stripe &stripe_bdata = L_bdata[iter];
+        const mat &udata = stripe_udata.getData();
+        const mat &adata = stripe_adata.getData();
+        const mat &bdata = stripe_bdata.getData();
         
         int stripe_length = stripe_udata.giveLength();
-        uvec linear_indices = stripe_udata.getIndices();
+        const uvec &linear_indices = stripe_udata.getIndices();
         
         if(stripe_length < 2) {
             // For length 1, just copy input to output
-            u_out.elem(linear_indices) = stripe_udata.getData().t();
-            a_out.elem(linear_indices) = stripe_adata.getData().t();
-            b_out.elem(linear_indices) = stripe_bdata.getData().t();
+            u_out.elem(linear_indices) = udata.t();
+            a_out.elem(linear_indices) = adata.t();
+            b_out.elem(linear_indices) = bdata.t();
             continue;
         }
 
         ivec L(stripe_length);
-        vec Eps1R = Compute1rErrors(eta_s*stripe_udata.getData(), stripe_adata.getData(), stripe_bdata.getData(),
-                                    nr_channels, C_linear, S_linear, C_const, S_const);
-                                    
-        FindBest1DPartition(stripe_udata.getData(), stripe_adata.getData(), stripe_bdata.getData(), stripe_length,
-                            nr_channels, gamma_s, eta_s, Eps1R, C_linear, S_linear, C_const, S_const, L);
+        mat udata_scaled = eta_s*udata;
+        FindBest1DPartition(udata_scaled,adata,bdata,stripe_length,
+                            nr_channels,gamma_s,C_linear,S_linear,C_const,S_const,L);
 
-        mat a_curr = zeros(nr_channels, stripe_length);
-        mat b_curr = zeros(nr_channels, stripe_length);
-        mat u_curr = zeros(nr_channels, stripe_length);
+        mat a_curr(nr_channels, stripe_length, fill::none);
+        mat b_curr(nr_channels, stripe_length, fill::none);
+        mat u_curr(nr_channels, stripe_length, fill::none);
         
-        ReconstructionFromPartition(L, stripe_udata.getData(), stripe_adata.getData(), stripe_bdata.getData(),
-                                    stripe_length, nr_channels, eta_s, C_linear, S_linear, u_curr, a_curr, b_curr);
+        ReconstructionFromPartition(L,udata,udata_scaled,adata,bdata,
+                                    stripe_length,nr_channels,eta_s,C_linear,S_linear,u_curr,a_curr,b_curr);
 
         u_out.elem(linear_indices) = u_curr.t();
         a_out.elem(linear_indices) = a_curr.t();

@@ -3,9 +3,10 @@
     Purpose: Python bindings for PALMS (Image and Point Cloud solvers).
 */
 
-#include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
+#include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <utility>
 #include "linewiseAffineMS.h"
 
 namespace py = pybind11;
@@ -110,7 +111,7 @@ sparse_solver_py(
             auto dat_buf = s.second.request();
             mat data(static_cast<double*>(dat_buf.ptr), nr_channels, idx_buf.size, false, true);
             
-            cpp_stripes.emplace_back(data, indices);
+            cpp_stripes.emplace_back(std::move(data), std::move(indices));
         }
         return cpp_stripes;
     };
@@ -126,15 +127,18 @@ sparse_solver_py(
     mat S_const(static_cast<double*>(s_const.request().ptr), s_const.shape(0), s_const.shape(1), false, true);
 
     // Run Solver
-    RunSolverOnStripes(u_out_cube, a_out_cube, b_out_cube, nr_channels, 
-                       L_udata, L_adata, L_bdata, gamma_s, eta_s, 
-                       C_linear, S_linear, C_const, S_const);
+    {
+        py::gil_scoped_release release;
+        RunSolverOnStripes(u_out_cube, a_out_cube, b_out_cube, nr_channels, 
+                           L_udata, L_adata, L_bdata, gamma_s, eta_s, 
+                           C_linear, S_linear, C_const, S_const);
+    }
 
     // FIX: Use std::make_tuple
     return std::make_tuple(u_out, a_out, b_out);
 }
 
-PYBIND11_MODULE(palms_cpp, m) {
+PYBIND11_MODULE(palms_cpp_orig, m) {
     m.doc() = "Python bindings for PALMS";
     
     m.def("linewise_solver", &linewise_solver_py, "Dense Image Solver",

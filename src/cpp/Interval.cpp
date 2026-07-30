@@ -1,47 +1,6 @@
 #include "Interval.h"
+#include <utility>
 
-// Getter
-int Interval::getL(){
-    return l;
-}
-int Interval::getR(){
-    return r;
-}
-double Interval::getEps(){
-    return eps;
-}
-mat Interval::getUdata(){
-    return u_data;
-}
-mat Interval::getAdata(){
-    return a_data;
-}
-mat Interval::getBdata(){
-    return b_data;
-}
-
-// Setter
-void Interval::setEps(double e){
-    eps = e;
-}
-void Interval::setL(int left){
-    l = left;
-}
-void Interval::setR(int right){
-    r = right;
-}
-void Interval::setUdata(mat y){
-    u_data = y; // Fixed typo from original code (was b_data)
-}
-void Interval::setAdata(mat z){
-    a_data = z;
-}
-void Interval::setBdata(mat w){
-    b_data = w;
-}
-// Destructor
-Interval::~Interval(){
-}
 // Constructor
 Interval::Interval(int left,int right,const int nr_channels,
         mat g, mat z, mat w){
@@ -49,17 +8,12 @@ Interval::Interval(int left,int right,const int nr_channels,
     l = left;
     r = right;
     eps = 0.0;
-    u_data = g;
-    a_data = z;
-    b_data = w;
+    u_data = std::move(g);
+    a_data = std::move(z);
+    b_data = std::move(w);
 }
 
 
-// Give interval / data length
-int Interval::giveLength() const
-{
-    return r-l+1;
-}
 // Add data point to the bottom
 void Interval::addBottomDataPoint(const int nr_channels,
         const mat &C_linear, const mat &S_linear,
@@ -74,10 +28,12 @@ void Interval::addBottomDataPoint(const int nr_channels,
     if (h == 1) {
         c = C_linear(1,0);
         s = S_linear(1,0);
-        vec f1_old = u_data.col(0);
-        vec x1_old = a_data.col(0);
-        u_data.col(0) = c*f1_old + s*x1_old;
-        a_data.col(0) = -s*f1_old + c*x1_old;
+        for(int q = 0; q < nr_channels; q++) {
+            hj_old = u_data(q,0);
+            xr_old = a_data(q,0);
+            u_data(q,0) = c*hj_old + s*xr_old;
+            a_data(q,0) = -s*hj_old + c*xr_old;
+        }
         
         u_data.resize(u_data.n_rows, 2);
         a_data.resize(a_data.n_rows, 2);
@@ -159,48 +115,58 @@ void Interval::addBottomDataPoint(const int nr_channels,
 // Update associated data i.e. sparse Givens rotate it (in reconstruction process)
 void Interval::givensRotateLinearData(int w, const mat &C_linear, const mat &S_linear){
     
-    double c,s;
+    double c,s, f1_old, fw_old, x1_old, xw_old;
     // mixed linear constant data
     // Handle first rotation separately
     if(w == 0) {
         c = C_linear(1,0);
         s = S_linear(1,0);
-        vec f1_old = u_data.col(0);
-        vec x1_old = a_data.col(0);
-        u_data.col(0) = c*f1_old + s*x1_old;
-        a_data.col(0) = -s*f1_old + c*x1_old;
+        for(uword q = 0; q < u_data.n_rows; q++) {
+            f1_old = u_data(q,0);
+            x1_old = a_data(q,0);
+            u_data(q,0) = c*f1_old + s*x1_old;
+            a_data(q,0) = -s*f1_old + c*x1_old;
+        }
 
     } else {
         if(w % 2 == 0) {
             // Do f
             c = C_linear(w,0);
             s = S_linear(w,0);
-            vec f1_old = u_data.col(0);
-            vec fw_old = u_data.col(w/2);
-            u_data.col(0) = c*f1_old + s*fw_old;
-            u_data.col(w/2) = -s*f1_old + c*fw_old;
+            for(uword q = 0; q < u_data.n_rows; q++) {
+                f1_old = u_data(q,0);
+                fw_old = u_data(q,w/2);
+                u_data(q,0) = c*f1_old + s*fw_old;
+                u_data(q,w/2) = -s*f1_old + c*fw_old;
+            }
 
             c = C_linear(w,1);
             s = S_linear(w,1);
-            fw_old = u_data.col(w/2);
-            vec x1_old = a_data.col(0);
-            a_data.col(0) = c*x1_old + s*fw_old;
-            u_data.col(w/2) = -s*x1_old + c*fw_old;
+            for(uword q = 0; q < u_data.n_rows; q++) {
+                fw_old = u_data(q,w/2);
+                x1_old = a_data(q,0);
+                a_data(q,0) = c*x1_old + s*fw_old;
+                u_data(q,w/2) = -s*x1_old + c*fw_old;
+            }
         } else {
             // Do x
             c = C_linear(w,0);
             s = S_linear(w,0);
-            vec f1_old = u_data.col(0);
-            vec xw_old = a_data.col((w-1)/2);
-            u_data.col(0) = c*f1_old + s*xw_old;
-            a_data.col((w-1)/2) = -s*f1_old + c*xw_old;
+            for(uword q = 0; q < u_data.n_rows; q++) {
+                f1_old = u_data(q,0);
+                xw_old = a_data(q,(w-1)/2);
+                u_data(q,0) = c*f1_old + s*xw_old;
+                a_data(q,(w-1)/2) = -s*f1_old + c*xw_old;
+            }
 
             c = C_linear(w,1);
             s = S_linear(w,1);
-            xw_old = a_data.col((w-1)/2);
-            vec x1_old = a_data.col(0);
-            a_data.col(0) = c*x1_old + s*xw_old;
-            a_data.col((w-1)/2) = -s*x1_old + c*xw_old;
+            for(uword q = 0; q < u_data.n_rows; q++) {
+                xw_old = a_data(q,(w-1)/2);
+                x1_old = a_data(q,0);
+                a_data(q,0) = c*x1_old + s*xw_old;
+                a_data(q,(w-1)/2) = -s*x1_old + c*xw_old;
+            }
         }
     }
 }
