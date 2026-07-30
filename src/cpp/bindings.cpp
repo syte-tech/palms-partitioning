@@ -70,9 +70,6 @@ linewise_solver_py(
 // --- 2. Point Cloud Solver (Sparse/Stripes) ---
 std::tuple<py::array_t<double>, py::array_t<double>, py::array_t<double>> 
 sparse_solver_py(
-    using Clock = std::chrono::steady_clock;
-    const auto t_total_start = Clock::now();
-
     int num_points, 
     int nr_channels,
     // Dummy inputs for shape/compatibility (content ignored if stripes provided)
@@ -90,6 +87,8 @@ sparse_solver_py(
     py::array_t<double> c_const,
     py::array_t<double> s_const
 ) {
+    using Clock = std::chrono::steady_clock;
+    const auto t_total_start = Clock::now();
 
     // Outputs (N x 1 x C)
     auto u_out = py::array_t<double, py::array::f_style>({num_points, 1, nr_channels});
