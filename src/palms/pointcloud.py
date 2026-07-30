@@ -472,3 +472,108 @@ def palms_point_cloud(
     partition = get_partitioning_sparse(points, a_mean, b_mean, c_mean, radius=partitioning_radius, slope_tol=partitioning_slope_tol, z_step_tol=partitioning_z_step_tol)
     
     return u_mean, partition, a_mean, b_mean, c_mean
+
+def palms_point_cloud_self_contained(
+        points,
+        resolution,
+        gamma=1.0,
+        max_iter=100,
+        nr_directions=8,
+        partitioning_slope_tol=0.05,
+        partitioning_z_step_tol=None,
+        partitioning_radius=None,
+        mode: StripeMode = 'graph',
+        verbose=True,
+        angles=None,
+    ):
+    """
+    PALMS point-cloud segmentation using one Python-to-C++ call for the full
+    iterative optimization loop.
+
+    This is an opt-in alternative to ``palms_point_cloud``. Stripe generation
+    and final partitioning remain in Python; the 100 x direction-dependent
+    optimization loop runs in C++.
+    """
+    if not hasattr(palms_cpp, 'palms_point_cloud_native_solver'):
+        raise RuntimeError(
+            "The installed palms_cpp extension does not provide "
+            "palms_point_cloud_native_solver. Rebuild the extension with the "
+            "native-loop bindings.cpp."
+        )
+
+    if partitioning_radius is None:
+        partitioning_radius = resolution * 5.0
+
+    if partitioning_z_step_tol is None:
+        partitioning_z_step_tol = resolution * 2.0
+
+    points = np.asarray(points)
+    if points.ndim != 2 or points.shape[1] < 3:
+        raise ValueError("points must have shape (N, 3) or wider")
+
+    f = np.ascontiguousarray(points[:, 2:3], dtype=np.float64)
+
+    if angles is None:
+        angles = np.linspace(0, np.pi, nr_directions, endpoint=False)
+    else:
+        angles = np.asarray(angles, dtype=np.float64)
+        nr_directions = len(angles)
+
+    directions = np.ascontiguousarray(
+        np.column_stack((np.cos(angles), np.sin(angles))),
+        dtype=np.float64,
+    )
+
+    if verbose:
+        print(f"Generating stripes for {nr_directions} directions...")
+
+    all_stripes = [
+        create_stripes(points, direction, resolution=resolution, mode=mode)
+        for direction in directions
+    ]
+    all_stripe_indices = [
+        [np.ascontiguousarray(indices, dtype=np.uint64) for indices in stripes]
+        for stripes in all_stripes
+    ]
+    max_len = max(
+        [len(indices) for stripes in all_stripes for indices in stripes] + [100]
+    )
+
+    if verbose:
+        print(
+            f"Running {max_iter} PALMS iterations in one native call "
+            f"across {nr_directions} directions..."
+        )
+
+    u_mean, a_mean, b_mean = palms_cpp.palms_point_cloud_native_solver(
+        f,
+        directions,
+        all_stripe_indices,
+        gamma,
+        max_iter,
+        max_len,
+    )
+
+    u_mean = np.asarray(u_mean).reshape(len(points), 1)
+    a_mean = np.asarray(a_mean).reshape(len(points), 1)
+    b_mean = np.asarray(b_mean).reshape(len(points), 1)
+    c_mean = (
+        u_mean
+        - a_mean * points[:, 0:1]
+        - b_mean * points[:, 1:2]
+    )
+
+    if verbose:
+        print("Generating Partition...")
+
+    partition = get_partitioning_sparse(
+        points,
+        a_mean,
+        b_mean,
+        c_mean,
+        radius=partitioning_radius,
+        slope_tol=partitioning_slope_tol,
+        z_step_tol=partitioning_z_step_tol,
+    )
+
+    return u_mean, partition, a_mean, b_mean, c_mean
