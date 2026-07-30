@@ -6,7 +6,7 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
-d#include <algorithm>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
