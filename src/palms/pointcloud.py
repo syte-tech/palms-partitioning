@@ -321,7 +321,8 @@ def palms_point_cloud(
         partitioning_radius=None, 
         mode: StripeMode = 'graph', 
         verbose=True, 
-        angles=None
+        angles=None,
+        log_convergence=False
     ):
     """
     PALMS for Point Clouds with arbitrary number of directions.
@@ -359,6 +360,10 @@ def palms_point_cloud(
         
     nr_dirs = len(all_stripes)
     max_len = max([len(s) for dirs in all_stripes for s in dirs] + [100])
+    all_stripe_indices = [
+        [np.ascontiguousarray(idx, dtype=np.uint64) for idx in stripes]
+        for stripes in all_stripes
+    ]
 
     # 2. ADMM Init
     u0 = f.copy(); a0 = np.zeros_like(f); b0 = np.zeros_like(f)
@@ -371,6 +376,9 @@ def palms_point_cloud(
     
     mu = 1e-3
     nu = min(450 * gamma * mu, 1.0)
+    use_indexed_solver = hasattr(palms_cpp, 'sparse_solver_indexed')
+    dummy = None
+    prev_u_mean = prev_a_mean = prev_b_mean = None
     
     # 3. Optimization Loop
     for it in range(1, max_iter + 1):
@@ -394,27 +402,34 @@ def palms_point_cloud(
             in_par  =  as_data * cos_t + bs_data * sin_t
             in_perp = -as_data * sin_t + bs_data * cos_t
             
-            list_u, list_a, list_b = [], [], []
             current_stripes = all_stripes[s]
+            current_stripe_indices = all_stripe_indices[s]
+
+            if use_indexed_solver:
+                u_res, p_res, q_res = palms_cpp.sparse_solver_indexed(
+                    N, nr_channels, us_data, in_par, in_perp,
+                    current_stripe_indices, gamma_s, eta, C_lin, S_lin, C_const, S_const
+                )
+            else:
+                if dummy is None:
+                    dummy = np.zeros((N,1,1), order='F')
+                list_u, list_a, list_b = [], [], []
+                for idx, idx_u64 in zip(current_stripes, current_stripe_indices):
+                    d_u = us_data[idx].T.copy(order='F')
+                    d_par = in_par[idx].T.copy(order='F')
+                    d_perp = in_perp[idx].T.copy(order='F')
+                    list_u.append((idx_u64, d_u))
+                    list_a.append((idx_u64, d_par))
+                    list_b.append((idx_u64, d_perp))
+
+                u_res, p_res, q_res = palms_cpp.sparse_solver(
+                    N, nr_channels, dummy, dummy, dummy,
+                    list_u, list_a, list_b, gamma_s, eta, C_lin, S_lin, C_const, S_const
+                )
             
-            for idx in current_stripes:
-                d_u = us_data[idx].T.copy(order='F')
-                d_par = in_par[idx].T.copy(order='F')
-                d_perp = in_perp[idx].T.copy(order='F')
-                
-                list_u.append((idx.astype(np.uint64), d_u))
-                list_a.append((idx.astype(np.uint64), d_par))
-                list_b.append((idx.astype(np.uint64), d_perp))
-            
-            dummy = np.zeros((N,1,1), order='F')
-            u_res, p_res, q_res = palms_cpp.sparse_solver(
-                N, nr_channels, dummy, dummy, dummy, 
-                list_u, list_a, list_b, gamma_s, eta, C_lin, S_lin, C_const, S_const
-            )
-            
-            u_out = np.array(u_res).reshape(N,1)
-            p_out = np.array(p_res).reshape(N,1)
-            q_out = np.array(q_res).reshape(N,1)
+            u_out = np.asarray(u_res).reshape(N,1)
+            p_out = np.asarray(p_res).reshape(N,1)
+            q_out = np.asarray(q_res).reshape(N,1)
             
             us[s] = u_out
             
@@ -431,6 +446,19 @@ def palms_point_cloud(
                 taus[s][t]    += nu * (as_[s] - as_[t])
                 rhos[s][t]    += nu * (bs[s] - bs[t])
         
+        if log_convergence:
+            current_u_mean = np.mean(us, axis=0)
+            current_a_mean = np.mean(as_, axis=0)
+            current_b_mean = np.mean(bs, axis=0)
+            if prev_u_mean is not None:
+                delta_u = np.max(np.abs(current_u_mean - prev_u_mean))
+                delta_a = np.max(np.abs(current_a_mean - prev_a_mean))
+                delta_b = np.max(np.abs(current_b_mean - prev_b_mean))
+                print(f"PALMS iteration {it}: max_delta_u={delta_u:.6e}, max_delta_a={delta_a:.6e}, max_delta_b={delta_b:.6e}")
+            prev_u_mean = current_u_mean
+            prev_a_mean = current_a_mean
+            prev_b_mean = current_b_mean
+
         if verbose: print(".", end="", flush=True)
         mu *= 1.3; nu *= 1.3
 

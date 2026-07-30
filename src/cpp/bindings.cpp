@@ -174,6 +174,94 @@ sparse_solver_py(
     return std::make_tuple(u_out, a_out, b_out);
 }
 
+std::tuple<py::array_t<double>, py::array_t<double>, py::array_t<double>>
+sparse_solver_indexed_py(
+    int num_points,
+    int nr_channels,
+    py::array_t<double, py::array::c_style | py::array::forcecast> u_in,
+    py::array_t<double, py::array::c_style | py::array::forcecast> a_in,
+    py::array_t<double, py::array::c_style | py::array::forcecast> b_in,
+    const std::vector<py::array_t<size_t, py::array::c_style | py::array::forcecast>> &stripe_indices,
+    double gamma_s,
+    double eta_s,
+    py::array_t<double> c_lin,
+    py::array_t<double> s_lin,
+    py::array_t<double> c_const,
+    py::array_t<double> s_const
+) {
+    auto u_buf = u_in.request();
+    auto a_buf = a_in.request();
+    auto b_buf = b_in.request();
+
+    if (u_buf.ndim != 2 || a_buf.ndim != 2 || b_buf.ndim != 2 ||
+        u_buf.shape[0] != num_points || a_buf.shape[0] != num_points || b_buf.shape[0] != num_points ||
+        u_buf.shape[1] != nr_channels || a_buf.shape[1] != nr_channels || b_buf.shape[1] != nr_channels) {
+        throw std::runtime_error("Input arrays must have shape (num_points, nr_channels)");
+    }
+
+    auto u_out = py::array_t<double, py::array::f_style>({num_points, 1, nr_channels});
+    auto a_out = py::array_t<double, py::array::f_style>({num_points, 1, nr_channels});
+    auto b_out = py::array_t<double, py::array::f_style>({num_points, 1, nr_channels});
+
+    cube u_out_cube(static_cast<double*>(u_out.request().ptr), num_points, 1, nr_channels, false, true);
+    cube a_out_cube(static_cast<double*>(a_out.request().ptr), num_points, 1, nr_channels, false, true);
+    cube b_out_cube(static_cast<double*>(b_out.request().ptr), num_points, 1, nr_channels, false, true);
+
+    const double *u_ptr = static_cast<const double*>(u_buf.ptr);
+    const double *a_ptr = static_cast<const double*>(a_buf.ptr);
+    const double *b_ptr = static_cast<const double*>(b_buf.ptr);
+
+    std::vector<Stripe> L_udata;
+    std::vector<Stripe> L_adata;
+    std::vector<Stripe> L_bdata;
+    L_udata.reserve(stripe_indices.size());
+    L_adata.reserve(stripe_indices.size());
+    L_bdata.reserve(stripe_indices.size());
+
+    for (const auto &py_indices : stripe_indices) {
+        auto idx_buf = py_indices.request();
+        const auto *idx_ptr = static_cast<const size_t*>(idx_buf.ptr);
+        const size_t stripe_length = static_cast<size_t>(idx_buf.size);
+
+        uvec indices(stripe_length);
+        mat u_data(nr_channels, stripe_length, fill::none);
+        mat a_data(nr_channels, stripe_length, fill::none);
+        mat b_data(nr_channels, stripe_length, fill::none);
+
+        for (size_t j = 0; j < stripe_length; ++j) {
+            const size_t point_index = idx_ptr[j];
+            if (point_index >= static_cast<size_t>(num_points)) {
+                throw std::runtime_error("Stripe index out of range");
+            }
+            indices(j) = static_cast<uvec::elem_type>(point_index);
+            const size_t row_offset = point_index * static_cast<size_t>(nr_channels);
+            for (int ch = 0; ch < nr_channels; ++ch) {
+                u_data(ch, j) = u_ptr[row_offset + static_cast<size_t>(ch)];
+                a_data(ch, j) = a_ptr[row_offset + static_cast<size_t>(ch)];
+                b_data(ch, j) = b_ptr[row_offset + static_cast<size_t>(ch)];
+            }
+        }
+
+        L_udata.emplace_back(std::move(u_data), indices);
+        L_adata.emplace_back(std::move(a_data), indices);
+        L_bdata.emplace_back(std::move(b_data), std::move(indices));
+    }
+
+    mat C_linear(static_cast<double*>(c_lin.request().ptr), c_lin.shape(0), c_lin.shape(1), false, true);
+    mat S_linear(static_cast<double*>(s_lin.request().ptr), s_lin.shape(0), s_lin.shape(1), false, true);
+    mat C_const(static_cast<double*>(c_const.request().ptr), c_const.shape(0), c_const.shape(1), false, true);
+    mat S_const(static_cast<double*>(s_const.request().ptr), s_const.shape(0), s_const.shape(1), false, true);
+
+    {
+        py::gil_scoped_release release;
+        RunSolverOnStripes(u_out_cube, a_out_cube, b_out_cube, nr_channels,
+                           L_udata, L_adata, L_bdata, gamma_s, eta_s,
+                           C_linear, S_linear, C_const, S_const);
+    }
+
+    return std::make_tuple(u_out, a_out, b_out);
+}
+
 PYBIND11_MODULE(palms_cpp, m) {
     m.doc() = "Python bindings for PALMS";
     
@@ -184,4 +272,5 @@ PYBIND11_MODULE(palms_cpp, m) {
           py::arg("nr_threads") = 1);
           
     m.def("sparse_solver", &sparse_solver_py, "Sparse Point Cloud Solver");
-}
+    m.def("sparse_solver_indexed", &sparse_solver_indexed_py, "Sparse Point Cloud Solver using full arrays and stripe indices");
+    }
