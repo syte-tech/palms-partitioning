@@ -1,6 +1,5 @@
 import sys
 import numpy as np
-import sys
 import scipy.sparse as sp
 import scipy.sparse.csgraph as csgraph
 import scipy.spatial
