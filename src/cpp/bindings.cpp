@@ -7,6 +7,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <algorithm>
+#include <limits>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -234,14 +235,21 @@ sparse_solver_indexed_py(
 }
 
 // --- 3. Full point-cloud optimization loop (single Python -> C++ call) ---
-std::tuple<py::array_t<double>, py::array_t<double>, py::array_t<double>>
+py::tuple
 palms_point_cloud_native_solver_py(
     py::array_t<double, py::array::c_style | py::array::forcecast> f_in,
     py::array_t<double, py::array::c_style | py::array::forcecast> directions_in,
     const std::vector<std::vector<py::array_t<size_t, py::array::c_style | py::array::forcecast>>> &all_stripe_indices,
     double gamma,
     int max_iter,
-    int max_len
+    int max_len,
+    bool early_stopping,
+    bool shadow_mode,
+    int min_iter,
+    int check_every,
+    int patience,
+    double abs_tol,
+    double rel_tol
 ) {
     using Clock = std::chrono::steady_clock;
     const auto t_total_start = Clock::now();
@@ -268,6 +276,18 @@ palms_point_cloud_native_solver_py(
     }
     if (max_iter < 1) {
         throw std::runtime_error("max_iter must be positive");
+    }
+    if (min_iter < 1 || min_iter > max_iter) {
+        throw std::runtime_error("min_iter must be in [1, max_iter]");
+    }
+    if (check_every < 1) {
+        throw std::runtime_error("check_every must be positive");
+    }
+    if (patience < 1) {
+        throw std::runtime_error("patience must be positive");
+    }
+    if (abs_tol < 0.0 || rel_tol < 0.0) {
+        throw std::runtime_error("Convergence tolerances must be non-negative");
     }
 
     const double *f_ptr = static_cast<const double*>(f_buf.ptr);
@@ -333,6 +353,22 @@ palms_point_cloud_native_solver_py(
     double solver_ms = 0.0;
     double writeback_ms = 0.0;
     double multipliers_ms = 0.0;
+    double convergence_ms = 0.0;
+
+    int iterations_run = max_iter;
+    int stable_checks = 0;
+    double final_abs_change = std::numeric_limits<double>::infinity();
+    double final_rel_change = std::numeric_limits<double>::infinity();
+    mat previous_u_mean;
+    mat previous_a_mean;
+    mat previous_b_mean;
+    bool have_previous_means = false;
+
+    bool shadow_candidate_captured = false;
+    int shadow_candidate_iteration = -1;
+    mat shadow_u_mean;
+    mat shadow_a_mean;
+    mat shadow_b_mean;
 
     {
         py::gil_scoped_release release;
@@ -503,6 +539,72 @@ palms_point_cloud_native_solver_py(
                 Clock::now() - t_multipliers_start
             ).count();
 
+            bool stop_now = false;
+            if (iteration % check_every == 0 || iteration == max_iter) {
+                const auto t_convergence_start = Clock::now();
+
+                mat current_u_mean(num_points, nr_channels, fill::zeros);
+                mat current_a_mean(num_points, nr_channels, fill::zeros);
+                mat current_b_mean(num_points, nr_channels, fill::zeros);
+                for (int s = 0; s < nr_dirs; ++s) {
+                    current_u_mean += us[s];
+                    current_a_mean += as_[s];
+                    current_b_mean += bs[s];
+                }
+                current_u_mean /= static_cast<double>(nr_dirs);
+                current_a_mean /= static_cast<double>(nr_dirs);
+                current_b_mean /= static_cast<double>(nr_dirs);
+
+                if (have_previous_means) {
+                    const double u_change = abs(current_u_mean - previous_u_mean).max();
+                    const double a_change = abs(current_a_mean - previous_a_mean).max();
+                    const double b_change = abs(current_b_mean - previous_b_mean).max();
+                    final_abs_change = std::max(u_change, std::max(a_change, b_change));
+
+                    const double current_scale = std::max(
+                        1.0,
+                        std::max(
+                            abs(current_u_mean).max(),
+                            std::max(abs(current_a_mean).max(), abs(current_b_mean).max())
+                        )
+                    );
+                    final_rel_change = final_abs_change / current_scale;
+
+                    const bool converged =
+                        final_abs_change <= abs_tol || final_rel_change <= rel_tol;
+                    stable_checks = converged ? stable_checks + 1 : 0;
+
+                    const bool would_stop =
+                        iteration >= min_iter && stable_checks >= patience;
+
+                    if (would_stop && shadow_mode && !shadow_candidate_captured) {
+                        shadow_u_mean = current_u_mean;
+                        shadow_a_mean = current_a_mean;
+                        shadow_b_mean = current_b_mean;
+                        shadow_candidate_iteration = iteration;
+                        shadow_candidate_captured = true;
+                    }
+
+                    if (would_stop && early_stopping) {
+                        stop_now = true;
+                        iterations_run = iteration;
+                    }
+                }
+
+                previous_u_mean = std::move(current_u_mean);
+                previous_a_mean = std::move(current_a_mean);
+                previous_b_mean = std::move(current_b_mean);
+                have_previous_means = true;
+
+                convergence_ms += std::chrono::duration<double, std::milli>(
+                    Clock::now() - t_convergence_start
+                ).count();
+            }
+
+            if (stop_now) {
+                break;
+            }
+
             mu *= 1.3;
             nu *= 1.3;
         }
@@ -553,15 +655,17 @@ palms_point_cloud_native_solver_py(
         t_total_end - t_total_start
     ).count();
     const double accounted_loop_ms =
-        angles_ms + linewise_ms + gather_ms + solver_ms + writeback_ms + multipliers_ms;
+        angles_ms + linewise_ms + gather_ms + solver_ms + writeback_ms +
+        multipliers_ms + convergence_ms;
     const double other_loop_ms = std::max(0.0, loop_ms - accounted_loop_ms);
 
     std::fprintf(
         stderr,
         "PALMS native-loop total %.3f ms | setup %.3f ms | angles %.3f ms | "
         "linewise %.3f ms | gather %.3f ms | solver %.3f ms | writeback %.3f ms | "
-        "multipliers %.3f ms | other-loop %.3f ms | output %.3f ms | "
-        "iterations %d | directions %d\n",
+        "multipliers %.3f ms | convergence %.3f ms | other-loop %.3f ms | output %.3f ms | "
+        "iterations %d/%d | directions %d | early-stop %s | shadow %s | stable-checks %d | "
+        "candidate-iteration %d | abs-change %.9g | rel-change %.9g\n",
         total_ms,
         setup_ms,
         angles_ms,
@@ -570,13 +674,61 @@ palms_point_cloud_native_solver_py(
         solver_ms,
         writeback_ms,
         multipliers_ms,
+        convergence_ms,
         other_loop_ms,
         output_ms,
+        iterations_run,
         max_iter,
-        nr_dirs
+        nr_dirs,
+        early_stopping ? "on" : "off",
+        shadow_mode ? "on" : "off",
+        stable_checks,
+        shadow_candidate_iteration,
+        final_abs_change,
+        final_rel_change
     );
 
-    return std::make_tuple(u_out, a_out, b_out);
+    if (!shadow_mode) {
+        py::tuple result(3);
+        result[0] = std::move(u_out);
+        result[1] = std::move(a_out);
+        result[2] = std::move(b_out);
+        return result;
+    }
+
+    py::object candidate_u = py::none();
+    py::object candidate_a = py::none();
+    py::object candidate_b = py::none();
+
+    if (shadow_candidate_captured) {
+        auto u_candidate_out = py::array_t<double>({num_points, nr_channels});
+        auto a_candidate_out = py::array_t<double>({num_points, nr_channels});
+        auto b_candidate_out = py::array_t<double>({num_points, nr_channels});
+        double *uc_ptr = static_cast<double*>(u_candidate_out.request().ptr);
+        double *ac_ptr = static_cast<double*>(a_candidate_out.request().ptr);
+        double *bc_ptr = static_cast<double*>(b_candidate_out.request().ptr);
+        for (int i = 0; i < num_points; ++i) {
+            for (int ch = 0; ch < nr_channels; ++ch) {
+                const size_t offset = static_cast<size_t>(i) * nr_channels + ch;
+                uc_ptr[offset] = shadow_u_mean(i, ch);
+                ac_ptr[offset] = shadow_a_mean(i, ch);
+                bc_ptr[offset] = shadow_b_mean(i, ch);
+            }
+        }
+        candidate_u = std::move(u_candidate_out);
+        candidate_a = std::move(a_candidate_out);
+        candidate_b = std::move(b_candidate_out);
+    }
+
+    py::tuple result(7);
+    result[0] = std::move(u_out);
+    result[1] = std::move(a_out);
+    result[2] = std::move(b_out);
+    result[3] = std::move(candidate_u);
+    result[4] = std::move(candidate_a);
+    result[5] = std::move(candidate_b);
+    result[6] = shadow_candidate_iteration;
+    return result;
 }
 
 PYBIND11_MODULE(palms_cpp, m) {
@@ -595,6 +747,13 @@ PYBIND11_MODULE(palms_cpp, m) {
         &palms_point_cloud_native_solver_py,
         "Run the full PALMS point-cloud optimization loop in one native call",
         py::arg("f"), py::arg("directions"), py::arg("all_stripe_indices"),
-        py::arg("gamma"), py::arg("max_iter"), py::arg("max_len")
+        py::arg("gamma"), py::arg("max_iter"), py::arg("max_len"),
+        py::arg("early_stopping") = false,
+        py::arg("shadow_mode") = false,
+        py::arg("min_iter") = 30,
+        py::arg("check_every") = 5,
+        py::arg("patience") = 3,
+        py::arg("abs_tol") = 1e-5,
+        py::arg("rel_tol") = 1e-5
     );
 }

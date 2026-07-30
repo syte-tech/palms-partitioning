@@ -473,7 +473,7 @@ def palms_point_cloud(
     
     return u_mean, partition, a_mean, b_mean, c_mean
 
-def palms_point_cloud_self_contained(
+def palms_point_cloud_native(
         points,
         resolution,
         gamma=1.0,
@@ -485,14 +485,30 @@ def palms_point_cloud_self_contained(
         mode: StripeMode = 'graph',
         verbose=True,
         angles=None,
+        early_stopping=False,
+        shadow_mode=False,
+        early_stop_min_iter=30,
+        early_stop_check_every=5,
+        early_stop_patience=3,
+        early_stop_abs_tol=1e-5,
+        early_stop_rel_tol=1e-5,
     ):
     """
     PALMS point-cloud segmentation using one Python-to-C++ call for the full
     iterative optimization loop.
 
     This is an opt-in alternative to ``palms_point_cloud``. Stripe generation
-    and final partitioning remain in Python; the 100 x direction-dependent
-    optimization loop runs in C++.
+    and final partitioning remain in Python; the direction-dependent optimization
+    loop runs in C++.
+
+    Early stopping is disabled by default, preserving the fixed ``max_iter``
+    behavior. Set ``early_stopping=True`` to stop after the aggregated u/a/b
+    solution remains below the absolute or relative tolerance for
+    ``early_stop_patience`` consecutive checks.
+
+    Set ``shadow_mode=True`` to capture the state where early stopping would
+    trigger, continue to ``max_iter``, and compare the candidate partition with
+    the full-run partition exactly. Shadow mode never changes the returned result.
     """
     if not hasattr(palms_cpp, 'palms_point_cloud_native_solver'):
         raise RuntimeError(
@@ -541,18 +557,35 @@ def palms_point_cloud_self_contained(
 
     if verbose:
         print(
-            f"Running {max_iter} PALMS iterations in one native call "
-            f"across {nr_directions} directions..."
+            f"Running up to {max_iter} PALMS iterations in one native call "
+            f"across {nr_directions} directions "
+            f"(early stopping: {'on' if early_stopping else 'off'}, "
+            f"shadow: {'on' if shadow_mode else 'off'})..."
         )
 
-    u_mean, a_mean, b_mean = palms_cpp.palms_point_cloud_native_solver(
+    native_result = palms_cpp.palms_point_cloud_native_solver(
         f,
         directions,
         all_stripe_indices,
         gamma,
         max_iter,
         max_len,
+        False if shadow_mode else early_stopping,
+        shadow_mode,
+        early_stop_min_iter,
+        early_stop_check_every,
+        early_stop_patience,
+        early_stop_abs_tol,
+        early_stop_rel_tol,
     )
+
+    if shadow_mode:
+        (u_mean, a_mean, b_mean, candidate_u, candidate_a, candidate_b,
+         candidate_iteration) = native_result
+    else:
+        u_mean, a_mean, b_mean = native_result
+        candidate_u = candidate_a = candidate_b = None
+        candidate_iteration = -1
 
     u_mean = np.asarray(u_mean).reshape(len(points), 1)
     a_mean = np.asarray(a_mean).reshape(len(points), 1)
@@ -575,5 +608,55 @@ def palms_point_cloud_self_contained(
         slope_tol=partitioning_slope_tol,
         z_step_tol=partitioning_z_step_tol,
     )
+
+    if shadow_mode:
+        if candidate_u is None:
+            print(
+                "PALMS shadow | candidate-triggered no | "
+                f"max-iterations {max_iter} | partition-exact n/a"
+            )
+        else:
+            candidate_u = np.asarray(candidate_u).reshape(len(points), 1)
+            candidate_a = np.asarray(candidate_a).reshape(len(points), 1)
+            candidate_b = np.asarray(candidate_b).reshape(len(points), 1)
+            candidate_c = (
+                candidate_u
+                - candidate_a * points[:, 0:1]
+                - candidate_b * points[:, 1:2]
+            )
+            candidate_partition = get_partitioning_sparse(
+                points,
+                candidate_a,
+                candidate_b,
+                candidate_c,
+                radius=partitioning_radius,
+                slope_tol=partitioning_slope_tol,
+                z_step_tol=partitioning_z_step_tol,
+            )
+
+            partition_exact = np.array_equal(candidate_partition, partition)
+            changed_labels = int(np.count_nonzero(candidate_partition != partition))
+            total_labels = int(partition.size)
+            u_exact = np.array_equal(candidate_u, u_mean)
+            a_exact = np.array_equal(candidate_a, a_mean)
+            b_exact = np.array_equal(candidate_b, b_mean)
+            max_u_diff = float(np.max(np.abs(candidate_u - u_mean), initial=0.0))
+            max_a_diff = float(np.max(np.abs(candidate_a - a_mean), initial=0.0))
+            max_b_diff = float(np.max(np.abs(candidate_b - b_mean), initial=0.0))
+            hypothetical_saved = max_iter - int(candidate_iteration)
+
+            print(
+                "PALMS shadow | candidate-triggered yes | "
+                f"candidate-iteration {candidate_iteration} | "
+                f"partition-exact {'yes' if partition_exact else 'no'} | "
+                f"changed-labels {changed_labels}/{total_labels} | "
+                f"u-exact {'yes' if u_exact else 'no'} | "
+                f"a-exact {'yes' if a_exact else 'no'} | "
+                f"b-exact {'yes' if b_exact else 'no'} | "
+                f"max-u-diff {max_u_diff:.9g} | "
+                f"max-a-diff {max_a_diff:.9g} | "
+                f"max-b-diff {max_b_diff:.9g} | "
+                f"hypothetical-saved {hypothetical_saved}/{max_iter}"
+            )
 
     return u_mean, partition, a_mean, b_mean, c_mean
