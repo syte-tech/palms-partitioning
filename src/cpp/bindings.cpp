@@ -138,7 +138,7 @@ sparse_solver_py(
     return std::make_tuple(u_out, a_out, b_out);
 }
 
-PYBIND11_MODULE(palms_cpp_orig, m) {
+PYBIND11_MODULE(palms_cpp, m) {
     m.doc() = "Python bindings for PALMS";
     
     m.def("linewise_solver", &linewise_solver_py, "Dense Image Solver",
