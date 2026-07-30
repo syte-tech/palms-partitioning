@@ -10,6 +10,7 @@
 #include "linewiseAffineMS.h"
 #include <chrono>
 #include <cstdio>
+#include <stdexcept>
 
 namespace py = pybind11;
 
@@ -189,6 +190,9 @@ sparse_solver_indexed_py(
     py::array_t<double> c_const,
     py::array_t<double> s_const
 ) {
+    using Clock = std::chrono::steady_clock;
+    const auto t_total_start = Clock::now();
+
     auto u_buf = u_in.request();
     auto a_buf = a_in.request();
     auto b_buf = b_in.request();
@@ -203,23 +207,52 @@ sparse_solver_indexed_py(
     auto a_out = py::array_t<double, py::array::f_style>({num_points, 1, nr_channels});
     auto b_out = py::array_t<double, py::array::f_style>({num_points, 1, nr_channels});
 
-    cube u_out_cube(static_cast<double*>(u_out.request().ptr), num_points, 1, nr_channels, false, true);
-    cube a_out_cube(static_cast<double*>(a_out.request().ptr), num_points, 1, nr_channels, false, true);
-    cube b_out_cube(static_cast<double*>(b_out.request().ptr), num_points, 1, nr_channels, false, true);
+    cube u_out_cube(
+        static_cast<double*>(u_out.request().ptr),
+        num_points,
+        1,
+        nr_channels,
+        false,
+        true
+    );
+    cube a_out_cube(
+        static_cast<double*>(a_out.request().ptr),
+        num_points,
+        1,
+        nr_channels,
+        false,
+        true
+    );
+    cube b_out_cube(
+        static_cast<double*>(b_out.request().ptr),
+        num_points,
+        1,
+        nr_channels,
+        false,
+        true
+    );
 
     const double *u_ptr = static_cast<const double*>(u_buf.ptr);
     const double *a_ptr = static_cast<const double*>(a_buf.ptr);
     const double *b_ptr = static_cast<const double*>(b_buf.ptr);
 
+    const auto t_gather_start = Clock::now();
+
     std::vector<Stripe> L_udata;
     std::vector<Stripe> L_adata;
     std::vector<Stripe> L_bdata;
+
     L_udata.reserve(stripe_indices.size());
     L_adata.reserve(stripe_indices.size());
     L_bdata.reserve(stripe_indices.size());
 
     for (const auto &py_indices : stripe_indices) {
         auto idx_buf = py_indices.request();
+
+        if (idx_buf.ndim != 1) {
+            throw std::runtime_error("Each stripe index array must be one-dimensional");
+        }
+
         const auto *idx_ptr = static_cast<const size_t*>(idx_buf.ptr);
         const size_t stripe_length = static_cast<size_t>(idx_buf.size);
 
@@ -230,34 +263,117 @@ sparse_solver_indexed_py(
 
         for (size_t j = 0; j < stripe_length; ++j) {
             const size_t point_index = idx_ptr[j];
+
             if (point_index >= static_cast<size_t>(num_points)) {
                 throw std::runtime_error("Stripe index out of range");
             }
+
             indices(j) = static_cast<uvec::elem_type>(point_index);
-            const size_t row_offset = point_index * static_cast<size_t>(nr_channels);
+
+            const size_t row_offset =
+                point_index * static_cast<size_t>(nr_channels);
+
             for (int ch = 0; ch < nr_channels; ++ch) {
-                u_data(ch, j) = u_ptr[row_offset + static_cast<size_t>(ch)];
-                a_data(ch, j) = a_ptr[row_offset + static_cast<size_t>(ch)];
-                b_data(ch, j) = b_ptr[row_offset + static_cast<size_t>(ch)];
+                const size_t input_offset =
+                    row_offset + static_cast<size_t>(ch);
+
+                u_data(ch, j) = u_ptr[input_offset];
+                a_data(ch, j) = a_ptr[input_offset];
+                b_data(ch, j) = b_ptr[input_offset];
             }
         }
 
-        L_udata.emplace_back(std::move(u_data), indices);
-        L_adata.emplace_back(std::move(a_data), indices);
+        L_udata.emplace_back(u_data, indices);
+        L_adata.emplace_back(a_data, indices);
         L_bdata.emplace_back(std::move(b_data), std::move(indices));
     }
 
-    mat C_linear(static_cast<double*>(c_lin.request().ptr), c_lin.shape(0), c_lin.shape(1), false, true);
-    mat S_linear(static_cast<double*>(s_lin.request().ptr), s_lin.shape(0), s_lin.shape(1), false, true);
-    mat C_const(static_cast<double*>(c_const.request().ptr), c_const.shape(0), c_const.shape(1), false, true);
-    mat S_const(static_cast<double*>(s_const.request().ptr), s_const.shape(0), s_const.shape(1), false, true);
+    const auto t_gather_end = Clock::now();
+
+    auto c_lin_buf = c_lin.request();
+    auto s_lin_buf = s_lin.request();
+    auto c_const_buf = c_const.request();
+    auto s_const_buf = s_const.request();
+
+    mat C_linear(
+        static_cast<double*>(c_lin_buf.ptr),
+        c_lin_buf.shape[0],
+        c_lin_buf.shape[1],
+        false,
+        true
+    );
+    mat S_linear(
+        static_cast<double*>(s_lin_buf.ptr),
+        s_lin_buf.shape[0],
+        s_lin_buf.shape[1],
+        false,
+        true
+    );
+    mat C_const(
+        static_cast<double*>(c_const_buf.ptr),
+        c_const_buf.shape[0],
+        c_const_buf.shape[1],
+        false,
+        true
+    );
+    mat S_const(
+        static_cast<double*>(s_const_buf.ptr),
+        s_const_buf.shape[0],
+        s_const_buf.shape[1],
+        false,
+        true
+    );
+
+    const auto t_solver_start = Clock::now();
 
     {
         py::gil_scoped_release release;
-        RunSolverOnStripes(u_out_cube, a_out_cube, b_out_cube, nr_channels,
-                           L_udata, L_adata, L_bdata, gamma_s, eta_s,
-                           C_linear, S_linear, C_const, S_const);
+
+        RunSolverOnStripes(
+            u_out_cube,
+            a_out_cube,
+            b_out_cube,
+            nr_channels,
+            L_udata,
+            L_adata,
+            L_bdata,
+            gamma_s,
+            eta_s,
+            C_linear,
+            S_linear,
+            C_const,
+            S_const
+        );
     }
+
+    const auto t_solver_end = Clock::now();
+    const auto t_total_end = Clock::now();
+
+    const double gather_ms =
+        std::chrono::duration<double, std::milli>(
+            t_gather_end - t_gather_start
+        ).count();
+
+    const double solver_ms =
+        std::chrono::duration<double, std::milli>(
+            t_solver_end - t_solver_start
+        ).count();
+
+    const double total_ms =
+        std::chrono::duration<double, std::milli>(
+            t_total_end - t_total_start
+        ).count();
+
+    const double setup_ms = total_ms - gather_ms - solver_ms;
+
+    std::fprintf(
+        stderr,
+        "PALMS indexed total %.3f ms | setup %.3f ms | gather %.3f ms | solver %.3f ms\n",
+        total_ms,
+        setup_ms,
+        gather_ms,
+        solver_ms
+    );
 
     return std::make_tuple(u_out, a_out, b_out);
 }
