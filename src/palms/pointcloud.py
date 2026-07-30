@@ -1,5 +1,6 @@
 import sys
 import numpy as np
+import sys
 import scipy.sparse as sp
 import scipy.sparse.csgraph as csgraph
 import scipy.spatial
@@ -610,21 +611,33 @@ def palms_point_cloud_native(
     )
 
     if shadow_mode:
-        if candidate_u is None:
-            print(
+        # Emit shadow diagnostics on stderr, matching the native timing logger.
+        # stdout is commonly buffered or redirected by batch runners, which can
+        # otherwise make these comparison lines disappear even though the
+        # candidate was captured correctly.
+        def _shadow_log(message):
+            print(message, file=sys.stderr, flush=True)
+
+        _shadow_log(
+            "PALMS shadow-wrapper | version 2 | "
+            f"candidate-iteration {int(candidate_iteration)}"
+        )
+
+        if candidate_u is None or int(candidate_iteration) < 0:
+            _shadow_log(
                 "PALMS shadow | candidate-triggered no | "
                 f"max-iterations {max_iter} | partition-exact n/a"
             )
         else:
-            candidate_u = np.asarray(candidate_u).reshape(len(points), 1)
-            candidate_a = np.asarray(candidate_a).reshape(len(points), 1)
-            candidate_b = np.asarray(candidate_b).reshape(len(points), 1)
+            candidate_u = np.asarray(candidate_u, dtype=np.float64).reshape(len(points), 1)
+            candidate_a = np.asarray(candidate_a, dtype=np.float64).reshape(len(points), 1)
+            candidate_b = np.asarray(candidate_b, dtype=np.float64).reshape(len(points), 1)
             candidate_c = (
                 candidate_u
                 - candidate_a * points[:, 0:1]
                 - candidate_b * points[:, 1:2]
             )
-            candidate_partition = get_partitioning_sparse(
+            candidate_partition = np.asarray(get_partitioning_sparse(
                 points,
                 candidate_a,
                 candidate_b,
@@ -632,11 +645,19 @@ def palms_point_cloud_native(
                 radius=partitioning_radius,
                 slope_tol=partitioning_slope_tol,
                 z_step_tol=partitioning_z_step_tol,
-            )
+            ))
+            final_partition = np.asarray(partition)
 
-            partition_exact = np.array_equal(candidate_partition, partition)
-            changed_labels = int(np.count_nonzero(candidate_partition != partition))
-            total_labels = int(partition.size)
+            if candidate_partition.shape != final_partition.shape:
+                raise RuntimeError(
+                    "Shadow partition shape mismatch: "
+                    f"candidate={candidate_partition.shape}, "
+                    f"final={final_partition.shape}"
+                )
+
+            partition_exact = np.array_equal(candidate_partition, final_partition)
+            changed_labels = int(np.count_nonzero(candidate_partition != final_partition))
+            total_labels = int(final_partition.size)
             u_exact = np.array_equal(candidate_u, u_mean)
             a_exact = np.array_equal(candidate_a, a_mean)
             b_exact = np.array_equal(candidate_b, b_mean)
@@ -645,9 +666,9 @@ def palms_point_cloud_native(
             max_b_diff = float(np.max(np.abs(candidate_b - b_mean), initial=0.0))
             hypothetical_saved = max_iter - int(candidate_iteration)
 
-            print(
+            _shadow_log(
                 "PALMS shadow | candidate-triggered yes | "
-                f"candidate-iteration {candidate_iteration} | "
+                f"candidate-iteration {int(candidate_iteration)} | "
                 f"partition-exact {'yes' if partition_exact else 'no'} | "
                 f"changed-labels {changed_labels}/{total_labels} | "
                 f"u-exact {'yes' if u_exact else 'no'} | "
