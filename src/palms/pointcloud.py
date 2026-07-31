@@ -473,7 +473,7 @@ def palms_point_cloud(
     
     return u_mean, partition, a_mean, b_mean, c_mean
 
-def palms_point_cloud_native(
+def palms_point_cloud_self_contained(
         points,
         resolution,
         gamma=1.0,
